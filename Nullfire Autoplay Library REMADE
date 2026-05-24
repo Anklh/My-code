@@ -1,0 +1,1513 @@
+-- ============================================
+-- FNF Autoplayer v3.0 - Precision Edition
+-- ============================================
+-- Focus: Maximum accuracy (Sick/Fresh consistency)
+-- Architecture: Predictive scheduling + RenderStepped precision
+-- ============================================
+
+local global = getgenv and getgenv() or _G
+local kp, kr = keypress, keyrelease
+local key = "FFAutoplayLib"
+
+if global[key] then
+	return global[key]
+end
+
+-- ============================================
+-- CONFIGURABLE VALUES (TOP SECTION)
+-- ============================================
+local CONFIG = {
+	Version = "3.0",
+
+	-- Timing & Accuracy
+	HoldDuration = 0.075,
+	HoldDurationRandom = 0.025,
+
+	-- ACCURACY MODES:
+	-- 0 = Standard (same as original, ~42ms Sick window)
+	-- 1 = Precise (tighter windows, ~30ms Sick window)
+	-- 2 = Frame-Perfect (aims for center of window, ~15ms target)
+	-- 3 = Fresh-Hunt (aims for exact alignment, ±15ms for Fresh)
+	AccuracyMode = 2,
+
+	-- Predictive timing offset (seconds)
+	-- Positive = hit EARLIER (compensate for input latency)
+	-- Negative = hit LATER
+	-- Default 0.008 = 8ms early (typical executor latency)
+	InputLatencyCompensation = 0.008,
+
+	-- Performance
+	Performance = 0,
+	MaxKPSPerKey = 0,
+	MaxKPS = 0,
+
+	-- Features
+	CopyEnemyNotes = false,
+	MoreStats = false,
+
+	-- Hit windows (seconds) - TUNABLE PER ACCURACY MODE
+	HitWindows = {
+		-- Standard (vanilla-like)
+		Standard = { Sick = 0.0425, Good = 0.0925, Ok = 0.1425, Bad = 0.1925, Miss = 0.3 },
+		-- Precise (tighter)
+		Precise = { Sick = 0.030, Good = 0.070, Ok = 0.120, Bad = 0.170, Miss = 0.3 },
+		-- Frame-Perfect (ultra tight)
+		FramePerfect = { Sick = 0.020, Good = 0.050, Ok = 0.100, Bad = 0.150, Miss = 0.3 },
+		-- Fresh-Hunt (aims for exact, tiny windows)
+		FreshHunt = { Sick = 0.015, Good = 0.040, Ok = 0.080, Bad = 0.120, Miss = 0.3 },
+	},
+
+	-- Internal
+	FpsBufferSize = 10,
+	SpeedRecalcDivisor = 48,
+
+	-- Debug
+	DebugTiming = false,  -- prints timing info
+}
+
+-- ============================================
+-- SERVICES & SHORTCUTS
+-- ============================================
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+
+local plr = Players.LocalPlayer
+local pgui = plr:WaitForChild("PlayerGui", 9e9)
+local rs = RunService
+local rse = rs.RenderStepped
+local uis = UserInputService
+local guiServ = GuiService
+local vim = VirtualInputManager
+
+local kk = Enum.KeyCode
+local ske = vim.SendKeyEvent
+
+-- Math shortcuts
+local max, min, clamp, abs, random, round, floor = math.max, math.min, math.clamp, math.abs, math.random, math.round, math.floor
+local inf = math.huge
+local insert, remove, find, sort, concat = table.insert, table.remove, table.find, table.sort, table.concat
+local ipairs, pairs = ipairs, pairs
+local typeof, tonumber, tostring = typeof, tonumber, tostring
+local pcall = pcall
+local tick = tick
+local wait, spawn = task.wait, task.spawn
+
+-- Vector shortcuts
+local v2 = vector and vector.create or Vector2.new
+local c3 = Color3.new
+
+-- ============================================
+-- EVENT SYSTEM (synchronous - matches original)
+-- ============================================
+local function newEvent()
+	local self = {
+		_Connections = {},
+	}
+
+	function self:Connect(fn)
+		local conn = {
+			Callback = fn,
+			Connected = true,
+			Enabled = true,
+		}
+		function conn:Disconnect()
+			self.Connected = false
+			self.Enabled = false
+		end
+		insert(self._Connections, conn)
+		return conn
+	end
+
+	function self:Once(fn)
+		local conn
+		conn = self:Connect(function(...)
+			conn:Disconnect()
+			fn(...)
+		end)
+		return conn
+	end
+
+	function self:Wait()
+		local result
+		local conn = self:Once(function(...)
+			result = {...}
+		end)
+		while not result do
+			wait()
+		end
+		return unpack(result)
+	end
+
+	function self:Fire(...)
+		local args = {...}
+		for i = #self._Connections, 1, -1 do
+			local conn = self._Connections[i]
+			if conn.Connected and conn.Enabled then
+				conn.Callback(unpack(args))
+			else
+				remove(self._Connections, i)
+			end
+		end
+	end
+
+	return self
+end
+
+-- ============================================
+-- SETTINGS & STATE
+-- ============================================
+local settings = {
+	Version = CONFIG.Version,
+	AutoPlay = false,
+	PerfectSick = 0,
+	CopyEnemyNotes = CONFIG.CopyEnemyNotes,
+	Performance = CONFIG.Performance,
+	MaxKPSPerKey = CONFIG.MaxKPSPerKey,
+	MaxKPS = CONFIG.MaxKPS,
+	HoldDuration = CONFIG.HoldDuration,
+	HoldDurationRandom = CONFIG.HoldDurationRandom,
+	MoreStats = CONFIG.MoreStats,
+	Side = "Left",
+	Playing = false,
+	FPS = 0,
+	NotesRendered = 0,
+	KPS = 0,
+	NotesVisible = 0,
+	ScrollSpeed = 0,
+	DownScroll = false,
+	Lanes = 0,
+	RenderDelta = 0,
+	Chances = {
+		Sick = 100,
+		Good = 0,
+		Ok = 0,
+		Bad = 0,
+		Miss = 0,
+	},
+}
+
+local readonlyStats = { "Side", "Playing", "FPS", "NotesRendered", "KPS", "NotesVisible", "ScrollSpeed", "DownScroll", "Lanes", "RenderDelta" }
+
+-- Internal locals
+local fps, estFps, lastDelta = 0, 0, 0
+local psick = false
+local ap = false
+local maxkpspk, maxkps = 0, 0
+local hd, hdr = 0, 0
+local scrollSpeed = 0
+local cn = false
+local perf = 0
+local chances = settings.Chances
+local rendered, total = 0, 0
+local renderedOnLanes = { }
+
+-- ============================================
+-- PRECISION TIMING STATE
+-- ============================================
+local timingState = {
+	-- Measured input latency (seconds)
+	measuredLatency = CONFIG.InputLatencyCompensation,
+
+	-- Scheduled hits: {[note] = {key, scheduledTime, holdDuration, laneIndex}}
+	scheduledHits = {},
+
+	-- Active hits (currently waiting for release)
+	activeHits = {},
+
+	-- Hit statistics for adaptive tuning
+	hitTimes = {},  -- array of {scheduled, actual, delta}
+	avgDelta = 0,
+
+	-- Current offsets based on AccuracyMode
+	currentOffsets = CONFIG.HitWindows.Standard,
+}
+
+-- Update offsets when mode changes
+local function updateOffsets()
+	local mode = CONFIG.AccuracyMode
+	if mode == 0 then
+		timingState.currentOffsets = CONFIG.HitWindows.Standard
+	elseif mode == 1 then
+		timingState.currentOffsets = CONFIG.HitWindows.Precise
+	elseif mode == 2 then
+		timingState.currentOffsets = CONFIG.HitWindows.FramePerfect
+	elseif mode == 3 then
+		timingState.currentOffsets = CONFIG.HitWindows.FreshHunt
+	end
+end
+updateOffsets()
+
+-- ============================================
+-- EVENTS
+-- ============================================
+local settingChanged = newEvent()
+local changed = newEvent()
+local note = newEvent()
+local noteRemoved = newEvent()
+local gameStarted = newEvent()
+local gameEnded = newEvent()
+local message = newEvent()
+local keybindsChanged = newEvent()
+
+local escOpen, buzy = guiServ.MenuIsOpen, uis:GetFocusedTextBox() ~= nil
+
+guiServ.MenuClosed:Connect(function()
+	escOpen = false
+end)
+
+guiServ.MenuOpened:Connect(function()
+	escOpen = true
+end)
+
+uis.InputBegan:Connect(function(i, g)
+	buzy = g
+end)
+
+settingChanged:Connect(function(setting, value)
+	if setting == "AutoPlay" then
+		ap = value
+	elseif setting == "MaxKPSPerKey" then
+		maxkpspk = value
+	elseif setting == "MaxKPS" then
+		maxkps = value
+	elseif setting == "Chances" then
+		chances = value
+	elseif setting == "CopyEnemyNotes" then
+		cn = value
+	elseif setting == "HoldDuration" then
+		hd = abs(value)
+	elseif setting == "HoldDurationRandom" then
+		hdr = abs(value)
+	elseif setting == "Performance" then
+		perf = value
+	elseif setting == "AccuracyMode" then
+		CONFIG.AccuracyMode = value
+		updateOffsets()
+	elseif setting == "InputLatencyCompensation" then
+		CONFIG.InputLatencyCompensation = value
+		timingState.measuredLatency = value
+	end
+end)
+
+local events = {
+	Message = message,
+	NoteAdded = note,
+	NoteRemoved = noteRemoved,
+	KeybindsChanged = keybindsChanged,
+	SettingChanged = settingChanged,
+	Changed = changed,
+	GameStarted = gameStarted,
+	GameEnded = gameEnded,
+	Supported = (table and table.freeze or function(t) return t end)({
+		["SV"] = 1,
+		["Mod charts"] = 2,
+		["Multi-key"] = 2,
+		["60 FPS+"] = 2,
+		["Start mid-song"] = 0,
+	}),
+}
+
+-- ============================================
+-- FPS & DELTA TRACKING
+-- ============================================
+local fpsBuffer = { }
+local readonlyLookup = { }
+
+for _, v in ipairs(readonlyStats) do
+	readonlyLookup[v] = true
+end
+
+local function clone(t)
+	local copy = { }
+	for i, v in pairs(t) do
+		copy[i] = v
+	end
+	return copy
+end
+
+local oldSettings = clone(settings)
+local oldChances = clone(settings.Chances)
+
+local function getAverage(t)
+	local avg = 0
+	local l = #t
+	if l == 0 then return 0 end
+	for i = 1, l do
+		avg = avg + t[i]
+	end
+	avg = avg / l
+	return avg ~= avg and 0 or avg
+end
+
+local function append(t, v, s)
+	s = max(round(s), 1)
+	local len = #t
+	if len >= s then
+		remove(t, 1, len - s + 1)
+	end
+	insert(t, v)
+	return getAverage(t)
+end
+
+local function r(times)
+	local dt = 0
+	for i = 1, max(round(tonumber(times) or 1), 1) do
+		local s = tick()
+		rse:Wait()
+		dt = dt + (tick() - s)
+	end
+	return dt
+end
+
+spawn(function()
+	while true do
+		lastDelta = r()
+		fps = 1 / lastDelta
+		psick = fps > 20 and settings.PerfectSick or 0
+
+		append(fpsBuffer, fps, CONFIG.FpsBufferSize)
+		estFps = round(getAverage(fpsBuffer) * 10) / 10
+
+		settings.FPS = estFps
+		settings.RenderDelta = lastDelta
+
+		local Changed = false
+		local chancesChanged = false
+
+		for i, v in pairs(settings) do
+			if oldSettings[i] ~= v then
+				local isReadOnly = readonlyLookup[i]
+				if not isReadOnly then
+					settingChanged:Fire(i, v)
+				end
+				changed:Fire(i, v, isReadOnly)
+				Changed = true
+				chancesChanged = chancesChanged or (i == "Chances")
+				oldSettings[i] = v
+			end
+		end
+
+		if not chancesChanged then
+			local currentChances = settings.Chances
+			Changed = false
+			for i, v in pairs(currentChances) do
+				if oldChances[i] ~= v then
+					Changed = true
+					oldChances[i] = v
+				end
+			end
+			if Changed then
+				settingChanged:Fire("Chances", currentChances)
+				changed:Fire("Chances", currentChances, false)
+			end
+		end
+	end
+end)
+
+-- ============================================
+-- UTILITY FUNCTIONS
+-- ============================================
+local function getDistance(a, b)
+	return (a - b).Magnitude
+end
+
+local function getClosest(toIterate)
+	if not plr.Character then return end
+	local c, d = nil, inf
+	for _, v in ipairs(toIterate:GetChildren()) do
+		local m = getDistance(v:GetPivot().Position, plr.Character:GetPivot().Position)
+		if m < d then
+			c, d = v, m
+		end
+	end
+	return c, d
+end
+
+local function getMyStage()
+	if workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Stages") then
+		return getClosest(workspace.Map.Stages)
+	end
+end
+
+local function getMySide()
+	local stage = getMyStage()
+	if stage then
+		local node = getClosest(stage.Nodes)
+		if node then
+			return node.Name:sub(1, node.Name:find("_") - 1)
+		end
+	end
+end
+
+local side = getMySide() or "Left"
+local lanes = 0
+local isDownScroll = false
+local downscrollPropability = 0
+local power = 3
+
+local hit = { }
+
+local useX = true
+local function UDimToVector2(ud)
+	return v2(useX and ud.X.Scale or 0, ud.Y.Scale, 0)
+end
+
+local kbVals = { }
+local kbs = { }
+local lastKbs = concat(kbs, ",")
+
+events.Keybinds = kbs
+
+local function refreshKbs(t)
+	wait(t or 0)
+	kbs = getUnrepeated(kbVals)
+	local newKbs = concat(kbs, ",")
+	if newKbs ~= lastKbs then
+		lastKbs = newKbs
+		settingChanged:Fire("Keybinds", kbs)
+		events.Keybinds = kbs
+		events.KeybindsChanged:Fire(kbs)
+	end
+end
+
+local function raceEvents(events, timeout)
+	timeout = timeout or 1
+	local last = tick()
+	local cons = { }
+	local winner
+	for i, v in ipairs(events) do
+		cons[#cons + 1] = v:Once(function()
+			winner = i
+			for idx, val in ipairs(cons) do
+				val:Disconnect()
+			end
+		end)
+	end
+	repeat wait() until winner or tick() - last > timeout
+	winner = winner or 0
+	for idx, val in ipairs(cons) do
+		val:Disconnect()
+	end
+	return winner
+end
+
+-- ============================================
+-- KEYBIND RESOLUTION
+-- ============================================
+local function getUnrepeated(data)
+	local n = #data
+	local assignment = { }
+	local used = { }
+	local sortedIndices = { }
+	for i = 1, n do sortedIndices[i] = i end
+	sort(sortedIndices, function(a, b) return #data[a] < #data[b] end)
+
+	local backtrack; backtrack = function(idx)
+		if idx > n then return true end
+		local setIdx = sortedIndices[idx]
+		local candidates = { }
+		for _, val in ipairs(data[setIdx]) do
+			if not used[val] then
+				insert(candidates, val)
+			end
+		end
+		sort(candidates)
+		for _, val in ipairs(candidates) do
+			assignment[setIdx] = val
+			used[val] = true
+			if backtrack(idx + 1) then
+				return true
+			end
+			used[val] = nil
+			assignment[setIdx] = nil
+		end
+		return false
+	end
+
+	if backtrack(1) then
+		local result = { }
+		for i = 1, n do result[i] = assignment[i] end
+		return result
+	end
+	return false
+end
+
+-- ============================================
+-- CHANCE ROLLING
+-- ============================================
+local function rollChance()
+	local total = 0
+	for _, weight in pairs(chances) do
+		total = total + weight
+	end
+	if total <= 0 then return "Sick" end
+	local r = random() * total
+	local sum = 0
+	for k, weight in pairs(chances) do
+		sum = sum + weight
+		if r <= sum then
+			return k
+		end
+	end
+	return "Sick"
+end
+
+-- ============================================
+-- LABEL & LANE MANAGEMENT
+-- ============================================
+local labelAdded; labelAdded = function(laneNum, label, cons)
+	local textL = label:WaitForChild("Text", 9e9)
+	kbVals[laneNum] = kbVals[laneNum] or { }
+	local myIdx = #kbVals[laneNum] + 1
+	kbVals[laneNum][myIdx] = textL.Text
+
+	cons[#cons + 1] = textL:GetPropertyChangedSignal("Text"):Connect(function()
+		if textL.TextTransparency >= 0.95 then return end
+		kbVals[laneNum][myIdx] = textL.Text
+		refreshKbs(0)
+	end)
+end
+
+local rolled = { }
+local badNotes = { }
+local isModChart = false
+local badNoteAssets = { 
+	"rbxassetid://116778203667435", 
+	"rbxassetid://116254476280414", 
+	"rbxassetid://91620137594170", 
+	"rbxassetid://84581380793886", 
+	"rbxassetid://74989444694115" 
+}
+local actuallyVisible = 0
+
+local gpcsCache = { }
+local function toN(n)
+	return tonumber(n) or n
+end
+local function gpcs(v, n)
+	local cache = gpcsCache[toN(v.Name)] or { }
+	gpcsCache[v] = cache
+	local got = cache[n] or v:GetPropertyChangedSignal(n)
+	cache[n] = got
+	return got
+end
+
+local dummy = { }
+
+-- ============================================
+-- NOTE LIFECYCLE (preserved exactly)
+-- ============================================
+local function noteAdded(v, notest, mine, lane)
+	local isGood = not find(badNoteAssets, v:WaitForChild("LayeredSprite", 9e9):WaitForChild("2", 9e9).Image)
+	local toInsert
+	if isGood then
+		toInsert = notest
+		rolled[v] = rollChance()
+	elseif mine then
+		toInsert = badNotes[lane] or { }
+		badNotes[lane] = toInsert
+	else
+		toInsert = dummy
+	end
+
+	note:Fire(v, mine, lane, isGood)
+	insert(toInsert, v)
+
+	renderedOnLanes[lane] = renderedOnLanes[lane] or 0
+	local visible = perf >= 4 and mine and renderedOnLanes[lane] <= 64 // scrollSpeed and (renderedOnLanes[lane] <= 16 // scrollSpeed or renderedOnLanes[lane] % (8 * scrollSpeed // 1) == 0) or perf < 4
+	local val = visible and 1 or 0
+
+	renderedOnLanes[lane] = renderedOnLanes[lane] + val
+	total = total + 1
+	settings.NotesRendered = settings.NotesRendered + 1
+	rendered = rendered + 1
+	actuallyVisible = actuallyVisible + val
+	settings.NotesVisible = settings.NotesVisible + val
+
+	v.Visible = visible
+
+	gpcs(v, "Parent"):Wait()
+
+	noteRemoved:Fire(v, mine, lane, isGood)
+
+	renderedOnLanes[lane] = renderedOnLanes[lane] - val
+	settings.NotesRendered = settings.NotesRendered - 1
+	rendered = rendered - 1
+	actuallyVisible = actuallyVisible - val
+	settings.NotesVisible = settings.NotesVisible - val
+
+	local found = find(toInsert, v)
+	if found then
+		remove(toInsert, found)
+	end
+end
+
+local function sortF(a, b)
+	local cond = a.Position.Y.Scale > b.Position.Y.Scale
+	if isDownScroll then
+		cond = not cond
+	end
+	return cond
+end
+
+local function laneAdded(lane, isMine, notest, cons, receptors)
+	local laneNum = tonumber(lane.Name:sub(5))
+	if not laneNum then return end
+
+	notest[laneNum] = { }
+	notest = notest[laneNum]
+
+	local receptor = lane:WaitForChild("Receptor", 9e9)
+	receptors[laneNum] = receptor
+
+	if isMine then
+		lanes = max(lanes, laneNum)
+		settings.Lanes = lanes
+
+		wait(); r()
+
+		if lanes == laneNum then
+			local allNotes = { }
+			local side = isMine
+
+			for i = 1, lanes do
+				local lane = side:FindFirstChild("Lane" .. i)
+				if lane then
+					local notes = lane:FindFirstChild("Notes")
+					if notes then
+						for _, v in ipairs(notes:GetChildren()) do
+							insert(allNotes, v)
+						end
+					end
+				end
+			end
+
+			local n = #allNotes
+			if n ~= 0 then
+				local topOnes = 0
+				for _, v in ipairs(allNotes) do
+					if v.Position.Y.Scale < receptor.Position.Y.Scale + 0.5 then
+						topOnes = topOnes + 1
+					end
+				end
+				isDownScroll = topOnes / n > 0.5
+				downscrollPropability = isDownScroll and 1 or -1
+				settings.DownScroll = isDownScroll
+			end
+		end
+	end
+
+	local notes = lane:WaitForChild("Notes", 9e9)
+	local children = notes:GetChildren()
+
+	if #children ~= 0 then
+		local unsorted = { }
+		for _, v in ipairs(children) do
+			insert(unsorted, v)
+		end
+		sort(unsorted, sortF)
+		for i = 1, #unsorted do
+			spawn(noteAdded, unsorted[i], notest, not not isMine, laneNum)
+		end
+	end
+
+	cons[#cons + 1] = notes.ChildAdded:Connect(function(v)
+		local downscroll = v.Position.Y.Scale < receptor.Position.Y.Scale + 0.5
+		downscrollPropability = clamp((downscroll and power or -power) + downscrollPropability, -1, 1)
+		isDownScroll = downscrollPropability > 0
+		settings.DownScroll = isDownScroll
+
+		local found = find(notest, v)
+		if found then
+			remove(notest, found)
+		end
+
+		noteAdded(v, notest, not not isMine, laneNum)
+	end)
+
+	local labels = lane:WaitForChild("Labels", 9e9)
+	for _, v in ipairs(labels:GetChildren()) do
+		spawn(labelAdded, laneNum, v, cons)
+	end
+
+	cons[#cons + 1] = labels.ChildAdded:Connect(function(v)
+		spawn(labelAdded, laneNum, v, cons)
+	end)
+
+	spawn(refreshKbs, 0)
+end
+
+-- ============================================
+-- PRECISION HIT DETECTION (v3.0 - predictive)
+-- ============================================
+local offsets = timingState.currentOffsets
+
+local function updateHitWindows()
+	offsets = timingState.currentOffsets
+end
+
+-- Calculate EXACT time until note hits receptor center
+local function getTimeToHit(note, receptor)
+	local notePos = UDimToVector2(note.Position)
+	local receptorPos = UDimToVector2(receptor.Position) + v2(useX and 0.5 or 0, 0.5, 0)
+
+	-- Distance to receptor
+	local dist = getDistance(notePos, receptorPos)
+
+	-- Time = distance / speed
+	if speed > 0 then
+		return dist / speed
+	end
+	return inf
+end
+
+-- Check if note is behind receptor (already passed)
+local function isNoteBehind(note, receptor)
+	local noteY = UDimToVector2(note.Position).Y
+	local receptorY = UDimToVector2(receptor.Position).Y + 0.5
+
+	if isDownScroll then
+		return noteY < receptorY
+	end
+	return noteY > receptorY
+end
+
+-- ============================================
+-- INPUT SYSTEM (with latency compensation)
+-- ============================================
+local downKeys, keys = { }, { }
+local KPS = 0
+local kps = { }
+
+local function press(key, isDown)
+	ske(vim, isDown, key, false, game)
+end
+
+local function kpsP(key)
+	kps[key] = (kps[key] or 0) + 1
+	KPS = KPS + 1
+	settings.KPS = KPS
+
+	wait(1)
+
+	kps[key] = kps[key] - 1
+	KPS = KPS - 1
+	settings.KPS = KPS
+end
+
+local function kpsCount(key)
+	if maxkps > 0 and KPS > maxkps then return true end
+	kps[key] = kps[key] or 0
+	if maxkpspk > 0 and kps[key] > maxkpspk then return true end
+	spawn(kpsP, key)
+end
+
+-- IMMEDIATE pressKey (no spawn deferral for zero-duration)
+local function pressKeyImmediate(key, duration)
+	local keycode = kk:FromName(key)
+	if downKeys[key] then
+		downKeys[key] = false
+		press(keycode, false)
+	end
+
+	if kpsCount(key) or escOpen or buzy then return end
+
+	local myId = (keys[key] or 0) + 1
+	keys[key] = myId
+
+	press(keycode, true)
+
+	if duration and duration > 0 then
+		downKeys[key] = true
+		wait(duration)
+	end
+
+	if keys[key] == myId then
+		downKeys[key] = false
+		press(keycode, false)
+	end
+end
+
+-- ============================================
+-- PREDICTIVE CANHIT (v3.0)
+-- ============================================
+local canHit; canHit = function(note, receptor, isBadNote, laneIndex)
+	local timeToHit = getTimeToHit(note, receptor)
+	local behind = isNoteBehind(note, receptor)
+
+	if isBadNote then
+		return timeToHit, behind
+	else
+		local bad = badNotes[laneIndex]
+		local forceSick = false
+
+		if bad then
+			for i, v in ipairs(bad) do
+				local d, b = canHit(v, note, true, laneIndex)
+				forceSick = forceSick or (b and 1)
+				if (b and d < offsets.Miss) or (not b and d < timeToHit) then
+					return false, false, timeToHit, false, false
+				end
+			end
+		end
+
+		if behind then
+			return timeToHit <= offsets.Bad, true, timeToHit, false, false
+		end
+
+		local rolledVal = forceSick and "Sick" or rolled[note] or "Sick"
+		local inWindow = rolledVal ~= "Miss" and timeToHit <= offsets[rolledVal]
+		return inWindow, false, timeToHit, rolledVal == "Sick", forceSick
+	end
+end
+
+local one = UDim2.fromScale(1, 1)
+
+-- ============================================
+-- PRECISION HIT SCHEDULER (v3.0 core)
+-- ============================================
+
+-- Schedule a hit for exact time
+local function scheduleHit(note, key, timeToHit, holdDuration, lane)
+	if hit[note] then return end
+	if timingState.scheduledHits[note] then return end
+
+	-- Calculate exact hit time
+	local now = tick()
+	local scheduledTime = now + timeToHit - timingState.measuredLatency
+
+	-- For PerfectSick: aim for center of window, not edge
+	if psick > 0 then
+		-- Move hit time closer to perfect (center of Sick window)
+		local sickWindow = offsets.Sick
+		local targetOffset = sickWindow * 0.3  -- aim at 30% into window
+		scheduledTime = scheduledTime - targetOffset
+	end
+
+	-- Store scheduled hit
+	timingState.scheduledHits[note] = {
+		key = key,
+		scheduledTime = scheduledTime,
+		holdDuration = holdDuration,
+		lane = lane,
+		created = now,
+	}
+
+	if CONFIG.DebugTiming then
+		print(string.format("[SCHEDULE] Note in lane %s, hit in %.3fs (latency comp: %.3fs)", 
+			tostring(lane), timeToHit, timingState.measuredLatency))
+	end
+end
+
+-- Execute a scheduled hit
+local function executeHit(note, hitData)
+	if hit[note] then return end
+	hit[note] = true
+
+	local key = hitData.key
+	local holdDuration = hitData.holdDuration
+
+	-- Execute press immediately
+	pressKeyImmediate(key, holdDuration)
+
+	-- Track timing for adaptive tuning
+	local actualTime = tick()
+	local scheduledTime = hitData.scheduledTime
+	local delta = actualTime - scheduledTime
+
+	insert(timingState.hitTimes, {
+		scheduled = scheduledTime,
+		actual = actualTime,
+		delta = delta,
+	})
+
+	-- Keep only last 20 hits for averaging
+	if #timingState.hitTimes > 20 then
+		remove(timingState.hitTimes, 1)
+	end
+
+	-- Calculate average delta
+	local sum = 0
+	for _, h in ipairs(timingState.hitTimes) do
+		sum = sum + h.delta
+	end
+	timingState.avgDelta = sum / #timingState.hitTimes
+
+	-- Adaptive latency compensation
+	if #timingState.hitTimes >= 10 then
+		local avg = timingState.avgDelta
+		-- If consistently early/late by >2ms, adjust
+		if abs(avg) > 0.002 then
+			local adjustment = clamp(avg * 0.3, -0.005, 0.005)
+			timingState.measuredLatency = timingState.measuredLatency + adjustment
+			if CONFIG.DebugTiming then
+				print(string.format("[ADAPT] Latency adjusted by %.3fms (avg delta: %.3fms)", 
+					adjustment * 1000, avg * 1000))
+			end
+		end
+	end
+
+	-- Cleanup
+	local winner = raceEvents({ gpcs(note, "Parent"), gpcs(note, "Position") }, 0)
+	hit[note] = false
+
+	if winner ~= 0 and note.Parent and not find(lane, note) then
+		insert(lane, 1, note)
+		spawn(sortLane, lane)
+	end
+end
+
+-- ============================================
+-- RENDERSTEPPED HIT PROCESSOR (v3.0)
+-- ============================================
+local function processScheduledHits()
+	local now = tick()
+	local executed = 0
+
+	for note, hitData in pairs(timingState.scheduledHits) do
+		-- Check if it's time to hit (with micro-tolerance)
+		if now >= hitData.scheduledTime - 0.001 then
+			-- Execute immediately
+			executeHit(note, hitData)
+			timingState.scheduledHits[note] = nil
+			executed = executed + 1
+		elseif now > hitData.created + 0.5 then
+			-- Stale hit (note probably missed), clean up
+			timingState.scheduledHits[note] = nil
+		end
+	end
+
+	return executed
+end
+
+-- ============================================
+-- LANE HIT PROCESSING (v3.0 - predictive)
+-- ============================================
+local function sortLane(lane)
+	sort(lane, sortF)
+end
+
+local function hitLane(lane, laneIndex, receptor)
+	if not receptor then return end
+
+	local key = kbs[laneIndex]
+	local meetYouAgain
+	local maxIterations = #lane * 3
+	local iterations = 0
+
+	while #lane ~= 0 and key and iterations < maxIterations do
+		iterations = iterations + 1
+
+		local note = lane[1]
+		if note == meetYouAgain then break end
+
+		local can, far, timeToHit, sick, force = canHit(note, receptor, false, laneIndex)
+
+		if can then
+			remove(lane, 1)
+
+			-- Calculate hold duration
+			local holdTime = 0
+			for _, v in ipairs(note:GetChildren()) do
+				if v and v.Size ~= one then
+					holdTime = abs(v.Size.Y.Scale / speed) + 0.1
+					break
+				end
+			end
+
+			local time = hd
+			if hdr > 0 then
+				time = time + (random() - 0.5) * 2 * abs(hdr)
+			end
+			time = time + holdTime
+
+			-- Schedule hit instead of immediate spawn
+			scheduleHit(note, key, timeToHit, time > 0 and time, lane)
+
+		elseif not far then
+			if meetYouAgain then
+				local pos = find(lane, meetYouAgain)
+				if pos then
+					insert(lane, 1, remove(lane, pos))
+				end
+			end
+			break
+		elseif not meetYouAgain then
+			meetYouAgain = note
+			insert(lane, remove(lane, 1))
+		end
+	end
+end
+
+-- ============================================
+-- MESSAGING
+-- ============================================
+local function notif(text)
+	while #message._Connections == 0 do wait() end
+	message:Fire(text)
+end
+
+local function msg(text)
+	spawn(notif, text)
+end
+
+-- ============================================
+-- SCROLL SPEED CALCULATION
+-- ============================================
+local ssMul = 1 / 5 * 100
+
+local function swap(val)
+	val[1] = v2(-(val[1].X - 0.5) + 0.5, -(val[1].Y - 0.5) + 0.5, 0)
+	val[3] = v2(-val[3].X, -val[3].Y, 0)
+end
+
+local function isDownS(notes, receptors)
+	local topOnes = 0
+	local allNotes = 0
+
+	for laneIndex, lane in pairs(notes) do
+		local receptor = receptors[laneIndex]
+		if receptor then
+			allNotes = allNotes + #lane
+			for _, note in ipairs(lane) do
+				if note.Position.Y.Scale < receptor.Position.Y.Scale + 0.5 then
+					topOnes = topOnes + 1
+				end
+			end
+		end
+	end
+
+	return topOnes / allNotes > 0.5
+end
+
+local function calculateNotes(notes, receptors)
+	local startPositions = { }
+
+	for laneIndex, lane in pairs(notes) do
+		local receptor = receptors[laneIndex]
+		if receptor then
+			for _, note in ipairs(lane) do
+				insert(startPositions, { UDimToVector2(note.Position), note, UDimToVector2(receptor.Position), receptor, lane, laneIndex })
+				break
+			end
+		end
+	end
+
+	local delta = r(fps / CONFIG.SpeedRecalcDivisor)
+	if #startPositions == 0 then return end
+
+	local gotSpeed = 0
+	local dlt = min(delta, 0.1)
+
+	if not isModChart and ap then
+		for _, v in ipairs(startPositions) do
+			if getDistance(UDimToVector2(v[4].Position), v[3]) / dlt > 0.1 then
+				isModChart = true
+				break
+			end
+		end
+	end
+
+	if isModChart and ap then
+		local isDown = isDownS(notes, receptors)
+		if isDownScroll ~= isDown then
+			for _, v in ipairs(startPositions) do
+				swap(v)
+			end
+		end
+		isDownScroll = isDown
+		settings.DownScroll = isDownScroll
+	end
+
+	for _, v in ipairs(startPositions) do
+		gotSpeed = gotSpeed + getDistance(UDimToVector2(v[2].Position) - (UDimToVector2(v[4].Position) - v[3]), v[1]) / delta
+	end
+
+	speed = gotSpeed / #startPositions
+	scrollSpeed = round(speed * ssMul) / 100
+
+	settings.ScrollSpeed = speed
+	settings.IsModChart = isModChart
+
+	for _, v in ipairs(startPositions) do
+		spawn(hitLane, v[5], v[6], v[4])
+	end
+end
+
+-- ============================================
+-- MAIN LOOP (v3.0 - RenderStepped driven)
+-- ============================================
+local function mainLoop(fields, window, dontStartAutoplay)
+	local mySide = fields[side]:WaitForChild("Inner", 9e9)
+	local enemySide = fields[side == "Left" and "Right" or "Left"]:WaitForChild("Inner", 9e9)
+
+	local myNotes = { }
+	local enemyNotes = { }
+	local myReceptors = { }
+	local enemyReceptors = { }
+	local cons = { }
+
+	for _, v in ipairs(mySide:GetChildren()) do
+		spawn(laneAdded, v, mySide, myNotes, cons, myReceptors)
+	end
+
+	cons[#cons + 1] = mySide.ChildAdded:Connect(function(v)
+		laneAdded(v, mySide, myNotes, cons, myReceptors)
+	end)
+
+	for _, v in ipairs(enemySide:GetChildren()) do
+		spawn(laneAdded, v, false, enemyNotes, cons, enemyReceptors)
+	end
+
+	cons[#cons + 1] = enemySide.ChildAdded:Connect(function(v)
+		laneAdded(v, false, enemyNotes, cons, enemyReceptors)
+	end)
+
+	if not dontStartAutoplay then
+		spawn(refreshKbs, 0)
+	end
+
+	-- v3.0: RenderStepped-driven precision loop
+	local lastCalc = 0
+	local calcInterval = 0
+
+	local function onRenderStep()
+		if not window.Parent then return false end
+
+		-- Process scheduled hits every frame (CRITICAL for accuracy)
+		processScheduledHits()
+
+		-- Periodic note calculation
+		if ap and not dontStartAutoplay then
+			local now = tick()
+			if now - lastCalc >= calcInterval then
+				lastCalc = now
+				calcInterval = lastDelta * (fps / CONFIG.SpeedRecalcDivisor)
+
+				local iHaveNotes = false
+				for _, v in pairs(myNotes) do
+					for _ in ipairs(v) do
+						iHaveNotes = true
+						break
+					end
+					if iHaveNotes then break end
+				end
+
+				local mine = iHaveNotes or not cn
+				calculateNotes(mine and myNotes or enemyNotes, mine and myReceptors or enemyReceptors)
+			end
+		end
+
+		return true
+	end
+
+	-- Connect to RenderStepped for maximum precision
+	local rsConn = rse:Connect(onRenderStep)
+	insert(cons, rsConn)
+
+	-- Wait for window to close
+	repeat wait() until not window.Parent
+
+	for _, v in ipairs(cons) do
+		v:Disconnect()
+	end
+end
+
+-- ============================================
+-- STATS UI
+-- ============================================
+local function statsAdded(stats, cons)
+	if stats:FindFirstChild("Title") then return end
+
+	local rowTemplate = stats:WaitForChild("Combo", 9e9):Clone()
+	local rows = { }
+	local totalRows = 0
+
+	local function addRow(name, isFirst)
+		local safeName = name:gsub(" ", "")
+		local row = rowTemplate:Clone()
+		row.Name = safeName
+		row.LayoutOrder = isFirst and -999 or 999 + totalRows
+		row.Parent = stats
+		totalRows = totalRows + 1
+
+		local label = row.Label
+		label.Text = name .. ": null"
+
+		local fn = function(_, value, prefix)
+			row.Visible = true
+			if typeof(value) == "string" then
+				label.Text = value
+			elseif tonumber(value) then
+				label.Text = name .. ": " .. (prefix or "") .. value
+			else
+				row.Visible = false
+			end
+		end
+
+		rows[safeName] = fn
+		return fn
+	end
+
+	addRow("Title", true)
+	addRow("Total Notes")
+	addRow("Rendered")
+	addRow("Autoplay KPS")
+	addRow("FPS")
+	addRow("Latency")
+	addRow("Accuracy")
+
+	cons[#cons + 1] = rse:Connect(function()
+		local hs = settings.MoreStats
+		if hs then
+			rows.Title(typeof(hs) == "string" and hs or false)
+			rows.Rendered("Rendered: " .. actuallyVisible .. " (" .. rendered .. ")")
+			rows.TotalNotes(total, "~")
+			rows.AutoplayKPS(KPS)
+			rows.FPS("FPS: <font color="#" .. (estFps < 60 and c3(1):Lerp(c3(0, 1), estFps / 60) or estFps < 120 and c3(0, 1):Lerp(c3(1, 0, 1), (estFps - 60) / 60) or estFps < 240 and c3(1, 0, 1):Lerp(c3(0.33, 0, 1), (estFps - 120) / 120) or c3(0.6, 0.2, 1)):ToHex() .. "">" .. ("%.1f"):format(estFps) .. "</font>")
+
+			-- v3.0 stats
+			local latencyMs = round(timingState.measuredLatency * 100000) / 100
+			rows.Latency("Latency: " .. latencyMs .. "ms")
+
+			local modeNames = {"Standard", "Precise", "Frame-Perfect", "Fresh-Hunt"}
+			rows.Accuracy("Mode: " .. modeNames[CONFIG.AccuracyMode + 1])
+		else
+			for i, v in pairs(rows) do
+				rows[i](nil, false)
+			end
+		end
+	end)
+end
+
+-- ============================================
+-- 3D RENDERING TOGGLE
+-- ============================================
+local function set3d(enabled)
+	rs:Set3dRenderingEnabled(enabled)
+end
+
+-- ============================================
+-- BLACK SCREEN
+-- ============================================
+local gui = Instance.new("ScreenGui", pgui)
+gui.Name = "Black"
+gui.DisplayOrder = -999
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.ResetOnSpawn = false
+
+local black = Instance.new("Frame", gui)
+black.BackgroundColor3 = c3()
+black.Size = UDim2.fromScale(2, 2)
+black.Position = UDim2.fromScale(0.5, 0.5)
+black.AnchorPoint = Vector2.new(0.5, 0.5)
+black.ZIndex = -999
+black.BackgroundTransparency = 1
+
+-- ============================================
+-- INPUT COMPATIBILITY & LATENCY MEASUREMENT
+-- ============================================
+local pressChecked = false
+
+local function pressCheck()
+	if pressChecked then return end
+	pressChecked = true
+
+	local testKey = kk.RightAlt
+	local pressed = false
+
+	local con = uis.InputBegan:Connect(function(input)
+		if input.KeyCode == testKey then
+			pressed = true
+		end
+	end)
+
+	local function tryPress(key, isDown)
+		pcall(press, key, isDown)
+	end
+
+	-- v3.0: Measure actual input latency
+	local latencyTests = { }
+	for i = 1, 5 do
+		local start = tick()
+		tryPress(testKey, true)
+		tryPress(testKey, false)
+		local elapsed = tick() - start
+		insert(latencyTests, elapsed)
+		wait(0.05)
+	end
+
+	local avgLatency = 0
+	for _, v in ipairs(latencyTests) do
+		avgLatency = avgLatency + v
+	end
+	avgLatency = avgLatency / #latencyTests
+
+	-- Set initial compensation based on measurement
+	if avgLatency > 0.001 then
+		timingState.measuredLatency = clamp(avgLatency * 0.5, 0.002, 0.02)
+	end
+
+	local function verify()
+		pressed = false
+		tryPress(testKey, true)
+		tryPress(testKey, false)
+		wait(0.1)
+		return pressed
+	end
+
+	local function WARN()
+		msg("Autoplayer might don't work, because executor for some reason doesn't support key pressing, or rejects them")
+	end
+
+	if not verify() then
+		if kp and kr then
+			local oldPress = press
+			press = function(key, isDown)
+				(isDown and kp or kr)(key.Name)
+			end
+
+			if not verify() then
+				press = function(key, isDown)
+					(isDown and kp or kr)(key)
+				end
+
+				if not verify() then
+					press = oldPress
+					WARN()
+				end
+			end
+		else
+			WARN()
+		end
+	end
+
+	con:Disconnect()
+end
+
+-- ============================================
+-- WINDOW HANDLER
+-- ============================================
+local isMobile = uis.TouchEnabled and not uis.KeyboardEnabled
+
+local function onWindow(window, dontStartAutoplay)
+	if window.Name ~= "Window" then return end
+
+	gameStarted:Fire()
+
+	lanes = 0
+	total = 0
+	kbVals = { }
+	badNotes = { }
+	speed = 0
+	scrollSpeed = 0
+	settings.ScrollSpeed = 0
+	isModChart = false
+	settings.IsModChart = false
+	settings.Lanes = 0
+	settings.Playing = true
+
+	-- Clear scheduled hits
+	timingState.scheduledHits = {}
+	timingState.activeHits = {}
+
+	local cons = { }
+	local gameField = window:WaitForChild("Game", 9e9)
+	local fields = gameField:WaitForChild("Fields", 9e9)
+
+	fields = {
+		Left = fields:WaitForChild("Left", 9e9),
+		Right = fields:WaitForChild("Right", 9e9),
+	}
+
+	if isMobile then
+		spawn(pressCheck)
+	end
+
+	spawn(mainLoop, fields, window, dontStartAutoplay)
+
+	local hud = gameField:WaitForChild("HUD", 9e9)
+	if hud:FindFirstChild("Stats") then
+		spawn(statsAdded, hud.Stats, cons)
+	end
+
+	cons[#cons + 1] = hud.ChildAdded:Connect(function(child)
+		if child.Name == "Stats" then
+			statsAdded(child, cons)
+		end
+	end)
+
+	local mySide = fields[side]
+	local enemySide = fields[side == "Left" and "Right" or "Left"]
+	local accuracy = hud:WaitForChild("AccuracyGauge", 9e9):WaitForChild("Ticks", 9e9)
+
+	local function perfc(setting, value)
+		if setting ~= "Performance" then return end
+
+		mySide.Visible = value <= 5
+		enemySide.Visible = value <= 2
+		accuracy.Visible = value <= 1
+		black.BackgroundTransparency = value >= 3 and 0 or 1
+
+		pcall(set3d, value <= 3)
+	end
+
+	cons[#cons + 1] = settingChanged:Connect(perfc)
+	perfc("Performance", perf)
+
+	repeat wait() until not window.Parent
+
+	gameEnded:Fire()
+	settings.Playing = false
+	black.BackgroundTransparency = 1
+	pcall(set3d, true)
+
+	for _, v in ipairs(cons) do
+		v:Disconnect()
+	end
+end
+
+-- ============================================
+-- METATABLE & EXPORT
+-- ============================================
+setmetatable(settings, { 
+	__index = function(self, key) 
+		return key == "Events" and events or events[key] 
+	end 
+})
+
+global[key] = settings
+
+-- ============================================
+-- INITIALIZATION
+-- ============================================
+local hasWindow = pgui:FindFirstChild("Window")
+if hasWindow then
+	spawn(onWindow, hasWindow, true)
+end
+
+spawn(function()
+	while fps == 0 do r() end
+	r()
+
+	if hasWindow then
+		msg("Unable to start the autoplay:\nScript must be ran before the game starts")
+	end
+
+	if not isMobile then
+		pressCheck()
+	end
+end)
+
+pgui.ChildAdded:Connect(onWindow)
+
+for i, v in pairs(settings) do
+	settingChanged:Fire(i, v)
+end
+
+while fps == 0 do r() end
+
+return settings
