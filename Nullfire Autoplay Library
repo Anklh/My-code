@@ -1,0 +1,1672 @@
+-- Credits to the Dev of Nullfire
+-- ============================================
+-- FNF Autoplayer v2.0 - Optimized Rewrite
+-- ============================================
+-- Improvements: O(1) note queues, squared distances, input batching,
+-- task scheduler, reduced GC pressure, better modchart handling
+-- ============================================
+
+local global = getgenv and getgenv() or _G
+local key = "FFAutoplayLib"
+if global[key] then return global[key] end
+
+-- ============================================
+-- CONFIGURABLE VALUES (TOP SECTION)
+-- ============================================
+local CONFIG = {
+    Version = "2.0",
+
+    -- Timing
+    HoldDuration = 0.075,
+    HoldDurationRandom = 0.025,
+
+    -- Performance
+    Performance = 0,           -- 0-5, higher = less lag
+    MaxKPSPerKey = 0,          -- 0 = unlimited
+    MaxKPS = 0,                -- 0 = unlimited
+
+    -- Accuracy
+    PerfectSick = 0,           -- 0-1, auto-perfect timing
+
+    -- Features
+    CopyEnemyNotes = false,
+    MoreStats = false,         -- true/false/string
+
+    -- Hit windows (seconds)
+    HitWindows = {
+        Sick = 0.0425,         -- 0.05 - 0.0075
+        Good = 0.0925,         -- 0.1 - 0.0075
+        Ok = 0.1425,           -- 0.15 - 0.0075
+        Bad = 0.1925,          -- 0.2 - 0.0075
+        Miss = 0.3,
+    },
+
+    -- Internal
+    MaxNotesPerLane = 64,
+    MinNotesPerLane = 16,
+    SpeedRecalcThreshold = 0.1,-- only recalc speed if delta > this
+    InputFlushInterval = 0,    -- 0 = every frame, higher = batch (ms)
+    TaskBudget = 0.005,        -- max seconds per frame for tasks
+}
+
+-- ============================================
+-- SERVICES & SHORTCUTS
+-- ============================================
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local HttpService = game:GetService("HttpService")
+
+local plr = Players.LocalPlayer
+local pgui = plr:WaitForChild("PlayerGui", 9e9)
+local rs = RunService
+local rse = rs.RenderStepped
+
+local kp, kr = keypress, keyrelease
+local kk = Enum.KeyCode
+local vim = VirtualInputManager
+
+-- Math shortcuts
+local max, min, clamp, abs, random, round, sqrt = 
+    math.max, math.min, math.clamp, math.abs, math.random, math.round, math.sqrt
+local inf = math.huge
+local floor = math.floor
+local ceil = math.ceil
+
+-- Table shortcuts
+local insert, remove, sort, concat = table.insert, table.remove, table.sort, table.concat
+local ipairs, pairs, next = ipairs, pairs, next
+local typeof, tonumber, tostring = typeof, tonumber, tostring
+local pcall, xpcall = pcall, xpcall
+local tick = tick
+local task_wait = task.wait
+local task_spawn = task.spawn
+local task_defer = task.defer
+
+-- Vector shortcuts
+local Vector2_new = Vector2.new
+
+-- ============================================
+-- EVENT SYSTEM (lightweight, no external deps)
+-- ============================================
+local function newEvent()
+    local self = {
+        _Connections = {},
+        _Once = {},
+    }
+
+    function self:Connect(fn)
+        local conn = {
+            Callback = fn,
+            Connected = true,
+            Enabled = true,
+        }
+        function conn:Disconnect()
+            self.Connected = false
+            self.Enabled = false
+        end
+        insert(self._Connections, conn)
+        return conn
+    end
+
+    function self:Once(fn)
+        local conn
+        conn = self:Connect(function(...)
+            conn:Disconnect()
+            fn(...)
+        end)
+        return conn
+    end
+
+    function self:Wait()
+        local result
+        local conn = self:Once(function(...)
+            result = {...}
+        end)
+        while not result do
+            task_wait()
+        end
+        return unpack(result)
+    end
+
+    function self:Fire(...)
+        local args = {...}
+        -- Iterate backwards to allow disconnect during iteration
+        for i = #self._Connections, 1, -1 do
+            local conn = self._Connections[i]
+            if conn.Connected and conn.Enabled then
+                task_defer(function()
+                    if conn.Connected then
+                        conn.Callback(unpack(args))
+                    end
+                end)
+            else
+                remove(self._Connections, i)
+            end
+        end
+    end
+
+    return self
+end
+
+-- ============================================
+-- TASK SCHEDULER (bounded concurrency)
+-- ============================================
+local TaskQueue = {
+    _queue = {},
+    _head = 1,
+    _tail = 0,
+    _running = 0,
+    _maxConcurrent = 8,
+}
+
+function TaskQueue:Enqueue(fn, ...)
+    self._tail = self._tail + 1
+    self._queue[self._tail] = {fn, {...}}
+end
+
+function TaskQueue:Process(budget)
+    local start = tick()
+    while self._head <= self._tail and (tick() - start) < budget do
+        local item = self._queue[self._head]
+        self._queue[self._head] = nil
+        self._head = self._head + 1
+
+        local ok, err = pcall(item[1], unpack(item[2]))
+        if not ok then
+            warn("[Autoplayer Task Error]", err)
+        end
+    end
+
+    -- Reset indices if empty to prevent overflow
+    if self._head > self._tail then
+        self._head = 1
+        self._tail = 0
+    end
+end
+
+-- ============================================
+-- DEQUE DATA STRUCTURE (O(1) push/pop both ends)
+-- ============================================
+local function newDeque()
+    return {
+        _data = {},
+        _head = 1,
+        _tail = 0,
+        _size = 0,
+    }
+end
+
+local Deque = {}
+
+function Deque:PushBack(deque, value)
+    deque._tail = deque._tail + 1
+    deque._data[deque._tail] = value
+    deque._size = deque._size + 1
+end
+
+function Deque:PushFront(deque, value)
+    deque._head = deque._head - 1
+    deque._data[deque._head] = value
+    deque._size = deque._size + 1
+end
+
+function Deque:PopFront(deque)
+    if deque._size <= 0 then return nil end
+    local value = deque._data[deque._head]
+    deque._data[deque._head] = nil
+    deque._head = deque._head + 1
+    deque._size = deque._size - 1
+    return value
+end
+
+function Deque:PopBack(deque)
+    if deque._size <= 0 then return nil end
+    local value = deque._data[deque._tail]
+    deque._data[deque._tail] = nil
+    deque._tail = deque._tail - 1
+    deque._size = deque._size - 1
+    return value
+end
+
+function Deque:PeekFront(deque)
+    if deque._size <= 0 then return nil end
+    return deque._data[deque._head]
+end
+
+function Deque:PeekBack(deque)
+    if deque._size <= 0 then return nil end
+    return deque._data[deque._tail]
+end
+
+function Deque:IsEmpty(deque)
+    return deque._size <= 0
+end
+
+function Deque:Size(deque)
+    return deque._size
+end
+
+function Deque:Clear(deque)
+    for i = deque._head, deque._tail do
+        deque._data[i] = nil
+    end
+    deque._head = 1
+    deque._tail = 0
+    deque._size = 0
+end
+
+function Deque:Iterate(deque)
+    local i = deque._head - 1
+    return function()
+        i = i + 1
+        if i <= deque._tail then
+            return deque._data[i]
+        end
+        return nil
+    end
+end
+
+-- ============================================
+-- HASH SET (O(1) lookup/remove)
+-- ============================================
+local function newHashSet()
+    return {
+        _map = {},
+        _size = 0,
+    }
+end
+
+local HashSet = {}
+
+function HashSet:Add(set, value)
+    if not set._map[value] then
+        set._map[value] = true
+        set._size = set._size + 1
+        return true
+    end
+    return false
+end
+
+function HashSet:Remove(set, value)
+    if set._map[value] then
+        set._map[value] = nil
+        set._size = set._size - 1
+        return true
+    end
+    return false
+end
+
+function HashSet:Contains(set, value)
+    return set._map[value] == true
+end
+
+function HashSet:Size(set)
+    return set._size
+end
+
+function HashSet:Clear(set)
+    set._map = {}
+    set._size = 0
+end
+
+-- ============================================
+-- SETTINGS & STATE
+-- ============================================
+local settings = {
+    -- Mutable settings
+    AutoPlay = false,
+    PerfectSick = CONFIG.PerfectSick,
+    CopyEnemyNotes = CONFIG.CopyEnemyNotes,
+    Performance = CONFIG.Performance,
+    MaxKPSPerKey = CONFIG.MaxKPSPerKey,
+    MaxKPS = CONFIG.MaxKPS,
+    HoldDuration = CONFIG.HoldDuration,
+    HoldDurationRandom = CONFIG.HoldDurationRandom,
+    MoreStats = CONFIG.MoreStats,
+    Chances = {
+        Sick = 100,
+        Good = 0,
+        Ok = 0,
+        Bad = 0,
+        Miss = 0,
+    },
+
+    -- Read-only (computed)
+    Side = "Left",
+    Playing = false,
+    FPS = 0,
+    NotesRendered = 0,
+    KPS = 0,
+    NotesVisible = 0,
+    ScrollSpeed = 0,
+    DownScroll = false,
+    Lanes = 0,
+    RenderDelta = 0,
+    IsModChart = false,
+}
+
+local readonlyStats = {
+    Side = true, Playing = true, FPS = true,
+    NotesRendered = true, KPS = true, NotesVisible = true,
+    ScrollSpeed = true, DownScroll = true, Lanes = true,
+    RenderDelta = true, IsModChart = true,
+}
+
+-- Internal state
+local state = {
+    ap = false,
+    psick = false,
+    maxkpspk = 0,
+    maxkps = 0,
+    hd = CONFIG.HoldDuration,
+    hdr = CONFIG.HoldDurationRandom,
+    perf = CONFIG.Performance,
+    chances = settings.Chances,
+    cn = CONFIG.CopyEnemyNotes,
+
+    -- FPS
+    fps = 0,
+    estFps = 0,
+    lastDelta = 0,
+    fpsBuffer = {},
+    fpsBufferSize = 10,
+
+    -- Notes
+    rendered = 0,
+    total = 0,
+    actuallyVisible = 0,
+    renderedOnLanes = {},
+
+    -- Game state
+    side = "Left",
+    lanes = 0,
+    isDownScroll = false,
+    downscrollProbability = 0,
+    scrollSpeed = 0,
+    speed = 0,
+    isModChart = false,
+
+    -- Input
+    downKeys = {},
+    keys = {},
+    KPS = 0,
+    kps = {},
+
+    -- Keybinds
+    kbVals = {},
+    kbs = {},
+    lastKbs = "",
+
+    -- Hit tracking
+    hitSet = newHashSet(),
+    rolled = {},
+
+    -- UI state
+    escOpen = false,
+    buzy = false,
+    isMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled,
+
+    -- Cached values
+    lastSpeedCalc = 0,
+    lastSideCheck = 0,
+}
+
+-- ============================================
+-- EVENTS
+-- ============================================
+local events = {
+    NoteAdded = newEvent(),
+    NoteRemoved = newEvent(),
+    KeybindsChanged = newEvent(),
+    GameStarted = newEvent(),
+    GameEnded = newEvent(),
+    Message = newEvent(),
+    SettingChanged = newEvent(),
+    Changed = newEvent(),
+
+    Supported = (table and table.freeze or function(t) return t end)({
+        ["SV"] = 1,
+        ["Mod charts"] = 2,
+        ["Multi-key"] = 2,
+        ["60 FPS+"] = 2,
+        ["Start mid-song"] = 0,
+    }),
+}
+
+events.Keybinds = state.kbs
+
+-- ============================================
+-- CHANGE DETECTION (optimized, no table.clone)
+-- ============================================
+local oldSettings = {}
+local oldChances = {}
+
+local function shallowCopy(dst, src)
+    for k, v in pairs(src) do
+        if typeof(v) == "table" then
+            if not dst[k] then dst[k] = {} end
+            for k2, v2 in pairs(v) do
+                dst[k][k2] = v2
+            end
+        else
+            dst[k] = v
+        end
+    end
+end
+
+shallowCopy(oldSettings, settings)
+shallowCopy(oldChances, settings.Chances)
+
+-- ============================================
+-- SETTING CHANGE HANDLER
+-- ============================================
+events.SettingChanged:Connect(function(setting, value)
+    if setting == "AutoPlay" then
+        state.ap = value
+    elseif setting == "MaxKPSPerKey" then
+        state.maxkpspk = value
+    elseif setting == "MaxKPS" then
+        state.maxkps = value
+    elseif setting == "Chances" then
+        state.chances = value
+    elseif setting == "CopyEnemyNotes" then
+        state.cn = value
+    elseif setting == "HoldDuration" then
+        state.hd = abs(value)
+    elseif setting == "HoldDurationRandom" then
+        state.hdr = abs(value)
+    elseif setting == "Performance" then
+        state.perf = value
+    end
+end)
+
+-- ============================================
+-- FPS & DELTA TRACKING
+-- ============================================
+local function updateFPS()
+    while true do
+        local s = tick()
+        rse:Wait()
+        local delta = tick() - s
+
+        state.lastDelta = delta
+        state.fps = 1 / delta
+        state.psick = state.fps > 20 and settings.PerfectSick or 0
+
+        -- Rolling average
+        local buf = state.fpsBuffer
+        insert(buf, state.fps)
+        if #buf > state.fpsBufferSize then
+            remove(buf, 1)
+        end
+
+        local sum = 0
+        for i = 1, #buf do
+            sum = sum + buf[i]
+        end
+        state.estFps = round((sum / #buf) * 10) / 10
+
+        settings.FPS = state.estFps
+        settings.RenderDelta = state.lastDelta
+
+        -- Detect changes
+        local changedAny = false
+        local chancesChanged = false
+
+        for k, v in pairs(settings) do
+            if oldSettings[k] ~= v then
+                local isReadOnly = readonlyStats[k]
+                if not isReadOnly then
+                    events.SettingChanged:Fire(k, v)
+                end
+                events.Changed:Fire(k, v, isReadOnly)
+                changedAny = true
+                chancesChanged = chancesChanged or (k == "Chances")
+                oldSettings[k] = v
+            end
+        end
+
+        -- Check nested chances table
+        if not chancesChanged then
+            local ch = settings.Chances
+            local chChanged = false
+            for k, v in pairs(ch) do
+                if oldChances[k] ~= v then
+                    chChanged = true
+                    oldChances[k] = v
+                end
+            end
+            if chChanged then
+                events.SettingChanged:Fire("Chances", ch)
+                events.Changed:Fire("Chances", ch, false)
+            end
+        end
+    end
+end
+
+task_spawn(updateFPS)
+
+-- ============================================
+-- UTILITY FUNCTIONS
+-- ============================================
+
+-- Squared distance (avoids sqrt for comparisons)
+local function distSq(a, b)
+    local dx = a.X - b.X
+    local dy = a.Y - b.Y
+    return dx * dx + dy * dy
+end
+
+-- Only sqrt when we need actual distance
+local function getDistance(a, b)
+    return sqrt(distSq(a, b))
+end
+
+-- Cached UDim2 to Vector2 conversion
+local function UDimToVector2(ud)
+    return Vector2_new(ud.X.Scale, ud.Y.Scale)
+end
+
+-- Get closest object in a model
+local function getClosest(container)
+    if not plr.Character then return nil, inf end
+    local charPos = plr.Character:GetPivot().Position
+    local closest, minDist = nil, inf
+
+    for _, v in ipairs(container:GetChildren()) do
+        local d = getDistance(v:GetPivot().Position, charPos)
+        if d < minDist then
+            closest, minDist = v, d
+        end
+    end
+    return closest, minDist
+end
+
+-- Get player's stage side
+local function getMySide()
+    local map = workspace:FindFirstChild("Map")
+    if not map then return nil end
+    local stages = map:FindFirstChild("Stages")
+    if not stages then return nil end
+
+    local stage = getClosest(stages)
+    if not stage then return nil end
+
+    local nodes = stage:FindFirstChild("Nodes")
+    if not nodes then return nil end
+
+    local node = getClosest(nodes)
+    if not node then return nil end
+
+    local underscore = node.Name:find("_")
+    if underscore then
+        return node.Name:sub(1, underscore - 1)
+    end
+    return node.Name
+end
+
+-- Periodic side check (not every frame)
+local function sideChecker()
+    while true do
+        task_wait(0.5)
+        local newSide = getMySide()
+        if newSide then
+            state.side = newSide
+            settings.Side = newSide
+        end
+    end
+end
+task_spawn(sideChecker)
+
+-- ============================================
+-- CHANCE ROLLING
+-- ============================================
+local function rollChance()
+    local total = 0
+    for _, weight in pairs(state.chances) do
+        total = total + weight
+    end
+    if total <= 0 then return "Sick" end
+
+    local r = random() * total
+    local sum = 0
+    for k, weight in pairs(state.chances) do
+        sum = sum + weight
+        if r <= sum then
+            return k
+        end
+    end
+    return "Sick"
+end
+
+-- ============================================
+-- KEYBIND RESOLUTION (get unrepeated assignments)
+-- ============================================
+local function getUnrepeated(data)
+    local n = #data
+    if n == 0 then return {} end
+
+    local assignment = {}
+    local used = {}
+    local sortedIndices = {}
+    for i = 1, n do sortedIndices[i] = i end
+
+    sort(sortedIndices, function(a, b)
+        return #data[a] < #data[b]
+    end)
+
+    local function backtrack(idx)
+        if idx > n then return true end
+        local setIdx = sortedIndices[idx]
+
+        -- Collect candidates
+        local candidates = {}
+        for _, val in ipairs(data[setIdx]) do
+            if not used[val] then
+                insert(candidates, val)
+            end
+        end
+        sort(candidates)
+
+        for _, val in ipairs(candidates) do
+            assignment[setIdx] = val
+            used[val] = true
+            if backtrack(idx + 1) then
+                return true
+            end
+            used[val] = nil
+            assignment[setIdx] = nil
+        end
+        return false
+    end
+
+    if backtrack(1) then
+        local result = {}
+        for i = 1, n do result[i] = assignment[i] end
+        return result
+    end
+    return {}
+end
+
+-- ============================================
+-- INPUT SYSTEM (batched, with KPS limiting)
+-- ============================================
+local inputQueue = {}
+local inputQueueHead = 1
+local inputQueueTail = 0
+
+local function queueInput(key, isDown, duration)
+    inputQueueTail = inputQueueTail + 1
+    inputQueue[inputQueueTail] = {key, isDown, duration}
+end
+
+local function flushInputs()
+    while inputQueueHead <= inputQueueTail do
+        local item = inputQueue[inputQueueHead]
+        inputQueue[inputQueueHead] = nil
+        inputQueueHead = inputQueueHead + 1
+
+        local key, isDown = item[1], item[2]
+        local kkCode = kk:FromName(key)
+
+        -- Use VirtualInputManager
+        vim:SendKeyEvent(isDown, kkCode, false, game)
+    end
+
+    if inputQueueHead > inputQueueTail then
+        inputQueueHead = 1
+        inputQueueTail = 0
+    end
+end
+
+-- KPS tracking with accurate timing
+local kpsTimestamps = {}
+local kpsKeyTimestamps = {}
+
+local function checkKPS(key)
+    local now = tick()
+
+    -- Global KPS
+    if state.maxkps > 0 then
+        -- Clean old timestamps (>1s)
+        local cutoff = now - 1
+        local newTimestamps = {}
+        for _, t in ipairs(kpsTimestamps) do
+            if t > cutoff then
+                insert(newTimestamps, t)
+            end
+        end
+        kpsTimestamps = newTimestamps
+
+        if #kpsTimestamps >= state.maxkps then
+            return true
+        end
+    end
+
+    -- Per-key KPS
+    if state.maxkpspk > 0 then
+        kpsKeyTimestamps[key] = kpsKeyTimestamps[key] or {}
+        local keyTimestamps = kpsKeyTimestamps[key]
+        local cutoff = now - 1
+        local newKeyTimestamps = {}
+        for _, t in ipairs(keyTimestamps) do
+            if t > cutoff then
+                insert(newKeyTimestamps, t)
+            end
+        end
+        kpsKeyTimestamps[key] = newKeyTimestamps
+
+        if #newKeyTimestamps >= state.maxkpspk then
+            return true
+        end
+    end
+
+    -- Record this press
+    insert(kpsTimestamps, now)
+    if state.maxkpspk > 0 then
+        insert(kpsKeyTimestamps[key], now)
+    end
+
+    return false
+end
+
+local function pressKey(key, duration)
+    local kkCode = kk:FromName(key)
+
+    -- Release if already held
+    if state.downKeys[key] then
+        state.downKeys[key] = false
+        queueInput(key, false)
+    end
+
+    -- Check limits
+    if checkKPS(key) or state.escOpen or state.buzy then
+        return
+    end
+
+    -- Track key state
+    local myId = (state.keys[key] or 0) + 1
+    state.keys[key] = myId
+
+    -- Press
+    queueInput(key, true)
+    state.downKeys[key] = true
+
+    -- Update stats
+    state.KPS = state.KPS + 1
+    settings.KPS = state.KPS
+
+    -- Handle hold duration
+    local holdTime = state.hd
+    if state.hdr > 0 then
+        holdTime = holdTime + (random() - 0.5) * 2 * abs(state.hdr)
+    end
+    holdTime = holdTime + (duration or 0)
+
+    if holdTime > 0 then
+        task_delay(holdTime, function()
+            if state.keys[key] == myId then
+                state.downKeys[key] = false
+                queueInput(key, false)
+                state.KPS = max(0, state.KPS - 1)
+                settings.KPS = state.KPS
+            end
+        end)
+    else
+        state.downKeys[key] = false
+        queueInput(key, false)
+        state.KPS = max(0, state.KPS - 1)
+        settings.KPS = state.KPS
+    end
+end
+
+-- ============================================
+-- NOTE SYSTEM (using Deques instead of arrays)
+-- ============================================
+local badNoteAssets = {
+    ["rbxassetid://116778203667435"] = true,
+    ["rbxassetid://116254476280414"] = true,
+    ["rbxassetid://91620137594170"] = true,
+    ["rbxassetid://84581380793886"] = true,
+    ["rbxassetid://74989444694115"] = true,
+}
+
+-- Property changed signal cache
+local gpcsCache = {}
+local function gpcs(obj, prop)
+    local key = tostring(obj)
+    gpcsCache[key] = gpcsCache[key] or {}
+    local cache = gpcsCache[key]
+
+    if not cache[prop] then
+        cache[prop] = obj:GetPropertyChangedSignal(prop)
+    end
+    return cache[prop]
+end
+
+-- Check if note is behind receptor
+local function isBehind(notePos, receptorPos)
+    if state.isDownScroll then
+        return notePos.Y < receptorPos.Y
+    end
+    return notePos.Y > receptorPos.Y
+end
+
+-- Hit window check (using squared distance for speed)
+local function canHit(note, receptor, isBadNote, laneIndex)
+    local rPos = UDimToVector2(receptor.Position)
+    local nPos = UDimToVector2(note.Position)
+
+    -- Use actual distance for timing (need division by speed)
+    local distance = getDistance(rPos, nPos)
+    local timeDist = distance / state.speed
+
+    if isBadNote then
+        return timeDist, isBehind(nPos, rPos)
+    end
+
+    -- Check bad notes in this lane
+    local forceSick = false
+    local badLane = badNotes[laneIndex]
+    if badLane then
+        for _, badNote in Deque:Iterate(badLane) do
+            local badDist, badBehind = canHit(badNote, note, true, laneIndex)
+            forceSick = forceSick or (badBehind and 1)
+
+            if (badBehind and badDist < CONFIG.HitWindows.Miss) or 
+               (not badBehind and badDist < timeDist) then
+                return false, false, timeDist, false, false
+            end
+        end
+    end
+
+    if isBehind(nPos, rPos) then
+        return timeDist <= CONFIG.HitWindows.Bad, true, timeDist, false, false
+    end
+
+    local rolled = forceSick and "Sick" or state.rolled[note] or "Sick"
+    local window = CONFIG.HitWindows[rolled]
+
+    return rolled ~= "Miss" and timeDist <= window, false, timeDist, rolled == "Sick", forceSick
+end
+
+-- Note hit execution
+local function hitNote(note, key, dist, sick, laneDeque, force)
+    local shouldPerfect = force or state.psick
+
+    if sick and shouldPerfect > 0 then
+        local delay = dist * shouldPerfect
+        if delay > 0 then
+            task_wait(delay)
+        end
+    end
+
+    if HashSet:Contains(state.hitSet, note) then return end
+    HashSet:Add(state.hitSet, note)
+
+    -- Calculate hold duration from note children
+    local holdDuration = 0
+    for _, child in ipairs(note:GetChildren()) do
+        if child and child.Size ~= UDim2.fromScale(1, 1) then
+            holdDuration = abs(child.Size.Y.Scale / state.speed) + 0.1
+            break
+        end
+    end
+
+    pressKey(key, holdDuration)
+
+    -- Wait for note to be processed or removed
+    local parentConn = gpcs(note, "Parent")
+    local posConn = gpcs(note, "Position")
+
+    local removed = false
+    local function onRemove()
+        removed = true
+    end
+
+    local pConn = parentConn:Connect(onRemove)
+
+    -- Timeout after reasonable window
+    task_delay(CONFIG.HitWindows.Miss + 0.1, function()
+        removed = true
+    end)
+
+    while not removed do
+        task_wait()
+    end
+
+    pConn:Disconnect()
+    HashSet:Remove(state.hitSet, note)
+
+    -- If note still exists but not in lane, re-add it (missed timing)
+    if note.Parent and not Deque:Contains(laneDeque, note) then
+        Deque:PushFront(laneDeque, note)
+    end
+end
+
+-- Process a lane
+local function hitLane(laneDeque, laneIndex, receptor)
+    if not receptor or Deque:IsEmpty(laneDeque) then return end
+
+    local key = state.kbs[laneIndex]
+    if not key then return end
+
+    local maxIterations = Deque:Size(laneDeque) * 2
+    local iterations = 0
+    local meetYouAgain = nil
+
+    while not Deque:IsEmpty(laneDeque) and iterations < maxIterations do
+        iterations = iterations + 1
+        local note = Deque:PeekFront(laneDeque)
+
+        if note == meetYouAgain then break end
+
+        local can, far, dist, sick, force = canHit(note, receptor, false, laneIndex)
+
+        if can then
+            Deque:PopFront(laneDeque)
+            TaskQueue:Enqueue(hitNote, note, key, dist, sick, laneDeque, force)
+        elseif not far then
+            -- Note is coming but not in range yet
+            if meetYouAgain then
+                -- Cycle back
+                Deque:PopFront(laneDeque)
+                Deque:PushBack(laneDeque, meetYouAgain)
+            end
+            break
+        else
+            -- Note is behind receptor, skip for now
+            if not meetYouAgain then
+                meetYouAgain = note
+            end
+            Deque:PopFront(laneDeque)
+            Deque:PushBack(laneDeque, note)
+        end
+    end
+end
+
+-- ============================================
+-- LANE & NOTE MANAGEMENT
+-- ============================================
+local myNotes = {}      -- [laneIndex] = deque
+local enemyNotes = {}   -- [laneIndex] = deque
+local myReceptors = {}  -- [laneIndex] = receptor
+local enemyReceptors = {} -- [laneIndex] = receptor
+local badNotes = {}     -- [laneIndex] = deque
+
+local function sortNotes(a, b)
+    local cond = a.Position.Y.Scale > b.Position.Y.Scale
+    if state.isDownScroll then
+        cond = not cond
+    end
+    return cond
+end
+
+local function labelAdded(laneNum, label, cons)
+    local textL = label:WaitForChild("Text", 9e9)
+    state.kbVals[laneNum] = state.kbVals[laneNum] or {}
+    local myIdx = #state.kbVals[laneNum] + 1
+    state.kbVals[laneNum][myIdx] = textL.Text
+
+    local function onTextChanged()
+        if textL.TextTransparency >= 0.95 then return end
+        state.kbVals[laneNum][myIdx] = textL.Text
+        TaskQueue:Enqueue(refreshKbs, 0)
+    end
+
+    local conn = textL:GetPropertyChangedSignal("Text"):Connect(onTextChanged)
+    insert(cons, conn)
+end
+
+local function refreshKbs(delayTime)
+    task_wait(delayTime or 0)
+    state.kbs = getUnrepeated(state.kbVals)
+    local newKbs = concat(state.kbs, ",")
+
+    if newKbs ~= state.lastKbs then
+        state.lastKbs = newKbs
+        events.SettingChanged:Fire("Keybinds", state.kbs)
+        events.Keybinds = state.kbs
+        events.KeybindsChanged:Fire(state.kbs)
+    end
+end
+
+local function noteAdded(v, noteDeque, mine, laneNum, isGood)
+    events.NoteAdded:Fire(v, mine, laneNum, isGood)
+
+    if isGood then
+        state.rolled[v] = rollChance()
+        Deque:PushBack(noteDeque, v)
+    elseif mine then
+        badNotes[laneNum] = badNotes[laneNum] or newDeque()
+        Deque:PushBack(badNotes[laneNum], v)
+    end
+
+    -- Visibility calculation
+    state.renderedOnLanes[laneNum] = state.renderedOnLanes[laneNum] or 0
+    local visible = true
+
+    if state.perf >= 4 and mine then
+        local laneCount = state.renderedOnLanes[laneNum]
+        local threshold1 = floor(64 / state.scrollSpeed)
+        local threshold2 = floor(16 / state.scrollSpeed)
+
+        visible = laneCount <= threshold1 and 
+                  (laneCount <= threshold2 or laneCount % max(1, floor(8 * state.scrollSpeed)) == 0)
+    elseif state.perf < 4 then
+        visible = true
+    else
+        visible = false
+    end
+
+    local val = visible and 1 or 0
+    state.renderedOnLanes[laneNum] = state.renderedOnLanes[laneNum] + val
+    state.total = state.total + 1
+    state.rendered = state.rendered + 1
+    settings.NotesRendered = state.rendered
+
+    if visible then
+        state.actuallyVisible = state.actuallyVisible + 1
+        settings.NotesVisible = state.actuallyVisible
+    end
+
+    v.Visible = visible
+
+    -- Wait for removal
+    gpcs(v, "Parent"):Wait()
+
+    events.NoteRemoved:Fire(v, mine, laneNum, isGood)
+
+    state.renderedOnLanes[laneNum] = state.renderedOnLanes[laneNum] - val
+    state.rendered = state.rendered - 1
+    settings.NotesRendered = state.rendered
+
+    if visible then
+        state.actuallyVisible = state.actuallyVisible - 1
+        settings.NotesVisible = state.actuallyVisible
+    end
+
+    -- Remove from deque
+    -- Note: We need to find and remove. In practice, notes are removed in order
+    -- so this is usually PopFront. But for safety, we scan (rare case).
+    if isGood then
+        -- Rebuild deque without this note
+        local newDeque = newDeque()
+        for note in Deque:Iterate(noteDeque) do
+            if note ~= v then
+                Deque:PushBack(newDeque, note)
+            end
+        end
+        -- Replace
+        noteDeque._data = newDeque._data
+        noteDeque._head = newDeque._head
+        noteDeque._tail = newDeque._tail
+        noteDeque._size = newDeque._size
+    elseif mine and badNotes[laneNum] then
+        local newDeque = newDeque()
+        for note in Deque:Iterate(badNotes[laneNum]) do
+            if note ~= v then
+                Deque:PushBack(newDeque, note)
+            end
+        end
+        badNotes[laneNum]._data = newDeque._data
+        badNotes[laneNum]._head = newDeque._head
+        badNotes[laneNum]._tail = newDeque._tail
+        badNotes[laneNum]._size = newDeque._size
+    end
+end
+
+local function laneAdded(lane, isMine, notesTable, cons, receptors)
+    local laneNum = tonumber(lane.Name:sub(5))
+    if not laneNum then return end
+
+    notesTable[laneNum] = newDeque()
+    local noteDeque = notesTable[laneNum]
+
+    local receptor = lane:WaitForChild("Receptor", 9e9)
+    receptors[laneNum] = receptor
+
+    if isMine then
+        state.lanes = max(state.lanes, laneNum)
+        settings.Lanes = state.lanes
+
+        -- Detect downscroll from existing notes
+        task_wait()
+        rse:Wait()
+
+        if state.lanes == laneNum then
+            local allNotes = {}
+            for i = 1, state.lanes do
+                local l = isMine:FindFirstChild("Lane" .. i)
+                if l then
+                    local notes = l:FindFirstChild("Notes")
+                    if notes then
+                        for _, n in ipairs(notes:GetChildren()) do
+                            insert(allNotes, n)
+                        end
+                    end
+                end
+            end
+
+            local n = #allNotes
+            if n > 0 then
+                local topOnes = 0
+                for _, v in ipairs(allNotes) do
+                    if v.Position.Y.Scale < receptor.Position.Y.Scale + 0.5 then
+                        topOnes = topOnes + 1
+                    end
+                end
+                state.isDownScroll = topOnes / n > 0.5
+                state.downscrollProbability = state.isDownScroll and 1 or -1
+                settings.DownScroll = state.isDownScroll
+            end
+        end
+    end
+
+    local notes = lane:WaitForChild("Notes", 9e9)
+
+    -- Process existing notes
+    local children = notes:GetChildren()
+    if #children > 0 then
+        sort(children, sortNotes)
+        for _, v in ipairs(children) do
+            local isGood = not badNoteAssets[v:WaitForChild("LayeredSprite", 9e9):WaitForChild("2", 9e9).Image]
+            TaskQueue:Enqueue(noteAdded, v, noteDeque, not not isMine, laneNum, isGood)
+        end
+    end
+
+    -- Listen for new notes
+    local conn = notes.ChildAdded:Connect(function(v)
+        local downscroll = v.Position.Y.Scale < receptor.Position.Y.Scale + 0.5
+        state.downscrollProbability = clamp(
+            (downscroll and 3 or -3) + state.downscrollProbability, 
+            -1, 1
+        )
+        state.isDownScroll = state.downscrollProbability > 0
+        settings.DownScroll = state.isDownScroll
+
+        local isGood = not badNoteAssets[v:WaitForChild("LayeredSprite", 9e9):WaitForChild("2", 9e9).Image]
+        TaskQueue:Enqueue(noteAdded, v, noteDeque, not not isMine, laneNum, isGood)
+    end)
+    insert(cons, conn)
+
+    -- Process labels
+    local labels = lane:WaitForChild("Labels", 9e9)
+    for _, v in ipairs(labels:GetChildren()) do
+        TaskQueue:Enqueue(labelAdded, laneNum, v, cons)
+    end
+
+    local labelConn = labels.ChildAdded:Connect(function(v)
+        TaskQueue:Enqueue(labelAdded, laneNum, v, cons)
+    end)
+    insert(cons, labelConn)
+
+    TaskQueue:Enqueue(refreshKbs, 0)
+end
+
+-- ============================================
+-- SCROLL SPEED & MODCHART DETECTION
+-- ============================================
+local ssMul = 20  -- 1/5 * 100
+
+local function swapNoteData(noteData)
+    noteData[1] = Vector2_new(-(noteData[1].X - 0.5) + 0.5, -(noteData[1].Y - 0.5) + 0.5)
+    noteData[3] = Vector2_new(-noteData[3].X, -noteData[3].Y)
+end
+
+local function isDownScrollFromNotes(notes, receptors)
+    local topOnes, allNotes = 0, 0
+    for laneIndex, laneDeque in pairs(notes) do
+        local receptor = receptors[laneIndex]
+        if receptor then
+            local count = Deque:Size(laneDeque)
+            allNotes = allNotes + count
+            for note in Deque:Iterate(laneDeque) do
+                if note.Position.Y.Scale < receptor.Position.Y.Scale + 0.5 then
+                    topOnes = topOnes + 1
+                end
+            end
+        end
+    end
+    return allNotes > 0 and topOnes / allNotes > 0.5
+end
+
+local function calculateNotes(notes, receptors)
+    local startPositions = {}
+
+    for laneIndex, laneDeque in pairs(notes) do
+        local receptor = receptors[laneIndex]
+        if receptor then
+            local note = Deque:PeekFront(laneDeque)
+            if note then
+                insert(startPositions, {
+                    UDimToVector2(note.Position),
+                    note,
+                    UDimToVector2(receptor.Position),
+                    receptor,
+                    laneDeque,
+                    laneIndex,
+                })
+            end
+        end
+    end
+
+    if #startPositions == 0 then return end
+
+    -- Measure delta
+    local s = tick()
+    rse:Wait()
+    local delta = tick() - s
+    delta = min(delta, 0.1)
+
+    -- Modchart detection
+    if not state.isModChart and state.ap then
+        for _, v in ipairs(startPositions) do
+            if getDistance(UDimToVector2(v[4].Position), v[3]) / delta > 0.1 then
+                state.isModChart = true
+                break
+            end
+        end
+    end
+
+    -- Handle modchart downscroll changes
+    if state.isModChart and state.ap then
+        local isDown = isDownScrollFromNotes(notes, receptors)
+        if state.isDownScroll ~= isDown then
+            for _, v in ipairs(startPositions) do
+                swapNoteData(v)
+            end
+        end
+        state.isDownScroll = isDown
+        settings.DownScroll = isDown
+    end
+
+    -- Calculate speed
+    local gotSpeed = 0
+    for _, v in ipairs(startPositions) do
+        local notePos = UDimToVector2(v[2].Position)
+        local receptorPos = UDimToVector2(v[4].Position)
+        local startPos = v[1]
+        local dist = getDistance(notePos - (receptorPos - v[3]), startPos)
+        gotSpeed = gotSpeed + dist / delta
+    end
+
+    state.speed = gotSpeed / #startPositions
+    state.scrollSpeed = round(state.speed * ssMul) / 100
+    settings.ScrollSpeed = state.speed
+    settings.IsModChart = state.isModChart
+
+    -- Hit lanes
+    for _, v in ipairs(startPositions) do
+        TaskQueue:Enqueue(hitLane, v[5], v[6], v[4])
+    end
+end
+
+-- ============================================
+-- MAIN GAME LOOP
+-- ============================================
+local function mainLoop(fields, window, dontStartAutoplay)
+    local mySide = fields[state.side]:WaitForChild("Inner", 9e9)
+    local enemySide = fields[state.side == "Left" and "Right" or "Left"]:WaitForChild("Inner", 9e9)
+
+    -- Reset state
+    myNotes = {}
+    enemyNotes = {}
+    myReceptors = {}
+    enemyReceptors = {}
+    badNotes = {}
+    state.lanes = 0
+    state.total = 0
+    state.rendered = 0
+    state.actuallyVisible = 0
+    state.renderedOnLanes = {}
+    state.speed = 0
+    state.scrollSpeed = 0
+    state.isModChart = false
+    state.kbVals = {}
+    state.rolled = {}
+    HashSet:Clear(state.hitSet)
+
+    local cons = {}
+
+    -- Setup lanes
+    for _, v in ipairs(mySide:GetChildren()) do
+        TaskQueue:Enqueue(laneAdded, v, mySide, myNotes, cons, myReceptors)
+    end
+
+    local myConn = mySide.ChildAdded:Connect(function(v)
+        TaskQueue:Enqueue(laneAdded, v, mySide, myNotes, cons, myReceptors)
+    end)
+    insert(cons, myConn)
+
+    for _, v in ipairs(enemySide:GetChildren()) do
+        TaskQueue:Enqueue(laneAdded, v, false, enemyNotes, cons, enemyReceptors)
+    end
+
+    local enemyConn = enemySide.ChildAdded:Connect(function(v)
+        TaskQueue:Enqueue(laneAdded, v, false, enemyNotes, cons, enemyReceptors)
+    end)
+    insert(cons, enemyConn)
+
+    if not dontStartAutoplay then
+        TaskQueue:Enqueue(refreshKbs, 0)
+    end
+
+    -- Game loop
+    while window.Parent do
+        -- Flush inputs every frame
+        flushInputs()
+
+        -- Process task queue
+        TaskQueue:Process(CONFIG.TaskBudget)
+
+        if state.ap and not dontStartAutoplay then
+            local iHaveNotes = false
+            for _, laneDeque in pairs(myNotes) do
+                if Deque:Size(laneDeque) > 0 then
+                    iHaveNotes = true
+                    break
+                end
+            end
+
+            local mine = iHaveNotes or not state.cn
+            calculateNotes(
+                mine and myNotes or enemyNotes,
+                mine and myReceptors or enemyReceptors
+            )
+        else
+            rse:Wait()
+        end
+    end
+
+    -- Cleanup
+    for _, v in ipairs(cons) do
+        v:Disconnect()
+    end
+
+    events.GameEnded:Fire()
+    settings.Playing = false
+end
+
+-- ============================================
+-- STATS UI
+-- ============================================
+local function statsAdded(stats, cons)
+    if stats:FindFirstChild("Title") then return end
+
+    local rowTemplate = stats:WaitForChild("Combo", 9e9):Clone()
+    local rows = {}
+    local totalRows = 0
+
+    local function addRow(name, isFirst)
+        local safeName = name:gsub(" ", "")
+        local row = rowTemplate:Clone()
+        row.Name = safeName
+        row.LayoutOrder = isFirst and -999 or 999 + totalRows
+        row.Parent = stats
+        totalRows = totalRows + 1
+
+        local label = row.Label
+        label.Text = name .. ": null"
+
+        rows[safeName] = function(_, value, prefix)
+            row.Visible = true
+            if typeof(value) == "string" then
+                label.Text = value
+            elseif tonumber(value) then
+                label.Text = name .. ": " .. (prefix or "") .. value
+            else
+                row.Visible = false
+            end
+        end
+
+        return rows[safeName]
+    end
+
+    addRow("Title", true)
+    addRow("Total Notes")
+    addRow("Rendered")
+    addRow("Autoplay KPS")
+    addRow("FPS")
+
+    local statsConn = rse:Connect(function()
+        local hs = settings.MoreStats
+        if hs then
+            rows.Title(typeof(hs) == "string" and hs or false)
+            rows.Rendered("Rendered: " .. state.actuallyVisible .. " (" .. state.rendered .. ")")
+            rows.TotalNotes(state.total, "~")
+            rows.AutoplayKPS(state.KPS)
+
+            local fpsColor
+            if state.estFps < 60 then
+                fpsColor = Color3.new(1, 0, 0):Lerp(Color3.new(0, 1, 0), state.estFps / 60)
+            elseif state.estFps < 120 then
+                fpsColor = Color3.new(0, 1, 0):Lerp(Color3.new(1, 0, 1), (state.estFps - 60) / 60)
+            elseif state.estFps < 240 then
+                fpsColor = Color3.new(1, 0, 1):Lerp(Color3.new(0.33, 0, 1), (state.estFps - 120) / 120)
+            else
+                fpsColor = Color3.new(0.6, 0.2, 1)
+            end
+
+            rows.FPS("FPS: <font color="#" .. fpsColor:ToHex() .. "">" .. 
+                     ("%.1f"):format(state.estFps) .. "</font>")
+        else
+            for k, _ in pairs(rows) do
+                rows[k](nil, false)
+            end
+        end
+    end)
+    insert(cons, statsConn)
+end
+
+-- ============================================
+-- INPUT COMPATIBILITY CHECK
+-- ============================================
+local pressChecked = false
+
+local function pressCheck()
+    if pressChecked then return end
+    pressChecked = true
+
+    local testKey = kk.RightAlt
+    local pressed = false
+
+    local con = UserInputService.InputBegan:Connect(function(input)
+        if input.KeyCode == testKey then
+            pressed = true
+        end
+    end)
+
+    local function tryPress(key, isDown)
+        vim:SendKeyEvent(isDown, key, false, game)
+    end
+
+    local function verify()
+        tryPress(testKey, true)
+        tryPress(testKey, false)
+        task_wait(0.1)
+        return pressed
+    end
+
+    local function warnInput()
+        events.Message:Fire("Autoplayer may not work - executor doesn't support key pressing")
+    end
+
+    if not verify() then
+        -- Try fallback methods
+        if kp and kr then
+            local oldPress = tryPress
+            tryPress = function(key, isDown)
+                (isDown and kp or kr)(key.Name)
+            end
+
+            if not verify() then
+                tryPress = function(key, isDown)
+                    (isDown and kp or kr)(key)
+                end
+
+                if not verify() then
+                    tryPress = oldPress
+                    warnInput()
+                end
+            end
+        else
+            warnInput()
+        end
+    end
+
+    con:Disconnect()
+end
+
+-- ============================================
+-- WINDOW HANDLER
+-- ============================================
+local blackGui, blackFrame
+
+local function setupBlackScreen()
+    blackGui = Instance.new("ScreenGui")
+    blackGui.Name = "Black"
+    blackGui.DisplayOrder = -999
+    blackGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    blackGui.ResetOnSpawn = false
+    blackGui.Parent = pgui
+
+    blackFrame = Instance.new("Frame")
+    blackFrame.BackgroundColor3 = Color3.new(0, 0, 0)
+    blackFrame.Size = UDim2.fromScale(2, 2)
+    blackFrame.Position = UDim2.fromScale(0.5, 0.5)
+    blackFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+    blackFrame.ZIndex = -999
+    blackFrame.BackgroundTransparency = 1
+    blackFrame.Parent = blackGui
+end
+
+local function onWindow(window, dontStartAutoplay)
+    if window.Name ~= "Window" then return end
+
+    events.GameStarted:Fire()
+    settings.Playing = true
+
+    local cons = {}
+    local gameField = window:WaitForChild("Game", 9e9)
+    local fields = gameField:WaitForChild("Fields", 9e9)
+
+    fields = {
+        Left = fields:WaitForChild("Left", 9e9),
+        Right = fields:WaitForChild("Right", 9e9),
+    }
+
+    if state.isMobile then
+        task_spawn(pressCheck)
+    end
+
+    task_spawn(mainLoop, fields, window, dontStartAutoplay)
+
+    -- Stats
+    local hud = gameField:WaitForChild("HUD", 9e9)
+    if hud:FindFirstChild("Stats") then
+        task_spawn(statsAdded, hud.Stats, cons)
+    end
+
+    local statsConn = hud.ChildAdded:Connect(function(child)
+        if child.Name == "Stats" then
+            task_spawn(statsAdded, child, cons)
+        end
+    end)
+    insert(cons, statsConn)
+
+    -- Performance visibility
+    local mySide = fields[state.side]
+    local enemySide = fields[state.side == "Left" and "Right" or "Left"]
+    local accuracy = hud:WaitForChild("AccuracyGauge", 9e9):WaitForChild("Ticks", 9e9)
+
+    local function perfc(setting, value)
+        if setting ~= "Performance" then return end
+        mySide.Visible = value <= 5
+        enemySide.Visible = value <= 2
+        accuracy.Visible = value <= 1
+        if blackFrame then
+            blackFrame.BackgroundTransparency = value >= 3 and 0 or 1
+        end
+        pcall(function()
+            rs:Set3dRenderingEnabled(value <= 3)
+        end)
+    end
+
+    local perfConn = events.SettingChanged:Connect(perfc)
+    insert(cons, perfConn)
+    perfc("Performance", state.perf)
+
+    -- Wait for window close
+    repeat task_wait() until not window.Parent
+
+    events.GameEnded:Fire()
+    settings.Playing = false
+
+    if blackFrame then
+        blackFrame.BackgroundTransparency = 1
+    end
+    pcall(function()
+        rs:Set3dRenderingEnabled(true)
+    end)
+
+    for _, v in ipairs(cons) do
+        v:Disconnect()
+    end
+end
+
+-- ============================================
+-- METATABLE & EXPORT
+-- ============================================
+setmetatable(settings, {
+    __index = function(self, key)
+        if key == "Events" then
+            return events
+        end
+        return events[key]
+    end
+})
+
+global[key] = settings
+
+-- ============================================
+-- INITIALIZATION
+-- ============================================
+setupBlackScreen()
+
+local hasWindow = pgui:FindFirstChild("Window")
+if hasWindow then
+    task_spawn(onWindow, hasWindow, true)
+end
+
+task_spawn(function()
+    -- Wait for FPS to stabilize
+    while state.fps == 0 do
+        rse:Wait()
+    end
+    rse:Wait()
+
+    if hasWindow then
+        events.Message:Fire("Unable to start autoplay: Script must be run before the game starts")
+    end
+
+    if not state.isMobile then
+        pressCheck()
+    end
+end)
+
+pgui.ChildAdded:Connect(onWindow)
+
+-- Fire initial settings
+for k, v in pairs(settings) do
+    events.SettingChanged:Fire(k, v)
+end
+
+while state.fps == 0 do
+    rse:Wait()
+end
+
+return settings
